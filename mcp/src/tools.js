@@ -36,8 +36,19 @@ const inPath = (cwd) => ({
 const outPath = (outDir, cwd) => ({
   type: 'string',
   minLength: 1,
-  description: `Where to write the file: a file path — one there already is replaced — or a folder (one there, or a path ending in /) to write it into under the name ScanRuler gives it, numbered past a file of that name there (-2, -3 …). Without it, it goes into ${outDir} the same way. ${relativeFrom(cwd)}`,
+  description: `Where to write the file: a file path — one there already is refused, before anything runs, unless overwrite: true — or a folder (one there, or a path ending in /) to write it into under the name ScanRuler gives it, numbered past a file of that name there (-2, -3 …). Without it, it goes into ${outDir} the same way. ${relativeFrom(cwd)}`,
 })
+
+/** The `overwrite` a tool that writes a file takes: a file path given
+ *  replaces a file there only when told so. An export named like the last
+ *  one silently replaced a STEP someone meant to keep. */
+export const overwriteIn = {
+  type: 'boolean',
+  description: 'true: replace a file already at path. Without it a file there is refused, and nothing is written: give another path, a folder (the file is then numbered past one there), or overwrite: true when replacing it is meant.',
+}
+
+/** The refusal of a write over a file that is there, not told overwrite. */
+export const overwriteRefused = (target) => ({ code: 'invalid_input', message: `${target} is already there, and a file is not written over without overwrite: true. Give another path, a folder (the file is numbered past one there), or overwrite: true to replace it.` })
 
 const imagePath = (outDir, cwd) => ({
   type: 'string',
@@ -130,7 +141,8 @@ export function toolFor(command, { outDir, cwd }) {
     description += ' The picture comes back as an image; with `path` it is written to a file too, and with `inline: false` only there.'
   } else if (command.returnsFile) {
     input.properties.path = outPath(outDir, cwd)
-    description += ' The file is written to `path`; the result says where and how large it is, not its bytes.'
+    input.properties.overwrite = overwriteIn
+    description += ' The file is written to `path` — never over a file there unless `overwrite: true`; the result says where and how large it is, not its bytes.'
   }
   if (replacesSession(command)) {
     input.properties.saveTo = saveToIn(cwd)
@@ -265,6 +277,14 @@ export async function inputFor(command, args, { cwd }) {
     if (command.input?.properties?.name && input.name === undefined) input.name = basename(file)
     return { input, binaryKey: bytesKey, file }
   }
+  if (command.returnsFile && !command.returnsImage && input.path !== undefined && input.overwrite !== true) {
+    // Refused before the page runs it: a project saved over, or a long
+    // export made, only to be thrown away.
+    const target = absolute(String(input.path), cwd)
+    const there = /[\\/]$/.test(String(input.path)) ? null : await stat(target).catch(() => null)
+    if (there && !there.isDirectory()) throw overwriteRefused(target)
+  }
+  delete input.overwrite
   if (command.returnsFile || command.returnsImage) delete input.path
   if (command.returnsImage) delete input.inline
   return { input, binaryKey: null, file: null }
@@ -415,7 +435,7 @@ export const safeFileName = (name) => {
 
 /** Write a returned file where the call asked, or into `outDir`; the result
  *  then says where, in place of the bytes. A file path given is written,
- *  over one there; a folder — one there, or a path ending in a separator —
+ *  over one there only with `overwrite: true`; a folder — one there, or a path ending in a separator —
  *  or `outDir` takes the name ScanRuler gave the file, numbered past one
  *  already there (writeNew). */
 export async function saveFileResult(result, args, { cwd, outDir }) {
@@ -430,12 +450,15 @@ export async function saveFileResult(result, args, { cwd, outDir }) {
     target = given
     await mkdir(dirname(target), { recursive: true })
     // A picture comes from a tool marked read-only, which a client may run
-    // without asking, so it never replaces a file that is there.
+    // without asking, so it never replaces a file that is there; any other
+    // file only when the call says overwrite: true.
     const picture = String(file.mimeType ?? '').startsWith('image/')
+    const replace = !picture && args?.overwrite === true
     try {
-      await writeFile(target, file.bytes, picture ? { flag: 'wx' } : undefined)
+      await writeFile(target, file.bytes, replace ? undefined : { flag: 'wx' })
     } catch (e) {
       if (picture && e?.code === 'EEXIST') throw { code: 'invalid_input', message: `${target} is already there and a picture is not written over a file: give a new path, or a folder.` }
+      if (e?.code === 'EEXIST') throw overwriteRefused(target)
       throw e
     }
   }

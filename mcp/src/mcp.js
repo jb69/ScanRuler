@@ -28,7 +28,7 @@ import { lstat, mkdir, open, readdir, readFile, realpath, stat, writeFile } from
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { absolute, agentJson, batchedPicture, fileKind, imageContent, inputFor, relativeFrom, replacesSession, saveFileResult, TEXT_FILES, toolFor, toolName, waitIn, withFiles, wholeUtf8, writeNew } from './tools.js'
+import { absolute, agentJson, overwriteIn, overwriteRefused, batchedPicture, fileKind, imageContent, inputFor, relativeFrom, replacesSession, saveFileResult, TEXT_FILES, toolFor, toolName, waitIn, withFiles, wholeUtf8, writeNew } from './tools.js'
 import { jsonBytes, replyHead, replyMeasure } from './trace.js'
 
 /** The app's own commands as of this release, so the tools are there before
@@ -1162,12 +1162,13 @@ export function createMcpServer({
     own.push({
       name: 'scanruler_write',
       title: 'Write a text file beside the scan',
-      description: `Write a text file — a report, notes, a table of readings — next to the scan, as UTF-8: ${TEXT_KINDS.join(', ')} only, and only inside the folder this server last opened a scan or a project from (scan_open, project_load) or saved one into (saveTo), or a folder under it. A relative path is taken in that folder; an absolute one must lie in one of those folders, and a path may not climb out with "..". Hidden folders and files, and files agents and tools take instructions or settings from (CLAUDE.md, AGENTS.md, package.json and the like), are refused: pick another name. A file already there is replaced. Returns its path and size in bytes. Refused while this server has opened no scan or project from a folder — then open the scan with scan_open first, or write the file yourself.`,
+      description: `Write a text file — a report, notes, a table of readings — next to the scan, as UTF-8: ${TEXT_KINDS.join(', ')} only, and only inside the folder this server last opened a scan or a project from (scan_open, project_load) or saved one into (saveTo), or a folder under it. A relative path is taken in that folder; an absolute one must lie in one of those folders, and a path may not climb out with "..". Hidden folders and files, and files agents and tools take instructions or settings from (CLAUDE.md, AGENTS.md, package.json and the like), are refused: pick another name. A file already there is refused unless overwrite: true — a report rewritten each round passes it. Returns its path and size in bytes. Refused while this server has opened no scan or project from a folder — then open the scan with scan_open first, or write the file yourself.`,
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', minLength: 1, description: `The file: a name in the scan’s folder ("report.md"), a path under it ("report/sigma.md"), or an absolute path in it — ${TEXT_KINDS.join(', ')}.` },
           text: { type: 'string', description: 'What the file holds, as text.' },
+          overwrite: overwriteIn,
         },
         required: ['path', 'text'],
         additionalProperties: false,
@@ -1175,7 +1176,7 @@ export function createMcpServer({
       annotations: { readOnlyHint: false, openWorldHint: false },
       call: async (args) => {
         try {
-          return text(await writeText(args?.path, args?.text))
+          return text(await writeText(args?.path, args?.text, args?.overwrite === true))
         } catch (e) {
           return failure(e)
         }
@@ -1328,7 +1329,7 @@ export function createMcpServer({
 
   /** scanruler_write's file, kept to the folders a scan or a project came
    *  from — see its description. */
-  const writeText = async (path, body) => {
+  const writeText = async (path, body, overwrite = false) => {
     if (typeof path !== 'string' || path.length === 0) throw { code: 'invalid_input', message: 'path: give the file to write.' }
     if (typeof body !== 'string') throw { code: 'invalid_input', message: 'text: give what the file holds, as a string.' }
     const kind = extname(path).toLowerCase()
@@ -1359,7 +1360,12 @@ export function createMcpServer({
       throw { code: 'invalid_input', message: `path: ${target} leads to ${onDisk}, outside the folders a scan or a project was opened from.` }
     }
     await mkdir(dirname(target), { recursive: true })
-    await writeFile(target, body, 'utf8')
+    try {
+      await writeFile(target, body, { encoding: 'utf8', ...(overwrite ? {} : { flag: 'wx' }) })
+    } catch (e) {
+      if (e?.code === 'EEXIST') throw overwriteRefused(target)
+      throw e
+    }
     return { path: target, size: Buffer.byteLength(body, 'utf8') }
   }
 
@@ -1559,7 +1565,11 @@ export function createMcpServer({
       if (/nothing to save/i.test(e?.message ?? '')) return null
       throw { code: e?.code ?? 'failed', message: `Nothing was replaced: the session could not be saved first — ${e?.message ?? String(e)}` }
     }
-    const written = await saveFileResult(result, { path }, { cwd: base, outDir })
+    // saveTo, as an export's path, does not write over a file there: the
+    // project it would replace may be the one worth keeping.
+    const written = await saveFileResult(result, { path }, { cwd: base, outDir }).catch((e) => {
+      throw { code: e?.code ?? 'failed', message: `Nothing was replaced: ${e?.message ?? String(e)} saveTo takes no overwrite — give a folder, or a new name.` }
+    })
     if (!written?.file?.path) throw { code: 'failed', message: 'Nothing was replaced: project.save gave no file to save.' }
     rememberFolder(written.file.path)
     rememberProject(written.file.path)

@@ -151,6 +151,47 @@ export function mergePlaces(regions: readonly VolumeSpot[], patches: readonly Pa
     })
 }
 
+/** How deep past T a place must reach to be named though small, in T, and
+ *  how many such are named beyond the review's count. */
+export const DEEP_PLACE_T = 3
+export const DEEP_PLACES = 3
+
+/**
+ * The places a review names: the first `count` by material, then up to
+ * DEEP_PLACES of the rest that reach DEEP_PLACE_T × T deep or more, deepest
+ * first, marked deep. Ranked by volume alone, a hole through a thin wall —
+ * tens of mm³ — sat below a large shallow layer and was never named: the
+ * last nose cone's drain hole. Faces off are left out of the deep ones: a
+ * face a few tenths off is the map's, not a feature missed.
+ */
+export function namePlaces<P extends Pick<Place, 'kind' | 'maxDepth'>>(all: readonly P[], count: number, tolerance: number): (P & { deep?: true })[] {
+  const first: (P & { deep?: true })[] = all.slice(0, count)
+  const deep = all
+    .slice(count)
+    .filter((p) => p.kind !== 'off' && p.maxDepth >= DEEP_PLACE_T * tolerance)
+    .sort((a, b) => b.maxDepth - a.maxDepth)
+    .slice(0, DEEP_PLACES)
+    .map((p) => ({ ...p, deep: true as const }))
+  return [...first, ...deep]
+}
+
+/** How near the rim's centre, along its axis, a face of the bodies may lie
+ *  and the rim still be closed over: half the radius, or 2 T. */
+export const rimWindow = (radius: number, tolerance: number) => Math.max(0.5 * radius, 2 * tolerance)
+
+/**
+ * Whether the bodies close over a circular rim of the scan: a face of them
+ * crosses the rim's axis within rimWindow of its centre. `hits` are the
+ * distances along the axis, from the centre, where a ray along it crosses
+ * the bodies' skin — negative behind the centre; `inside`, whether the
+ * centre lies inside a solid. A hole cut there leaves the axis clear near
+ * the centre; a hole not cut puts the wall on it.
+ */
+export function rimClosed(hits: readonly number[], radius: number, tolerance: number, inside = false): boolean {
+  const w = rimWindow(radius, tolerance)
+  return inside || hits.some((t) => Math.abs(t) <= w)
+}
+
 // ---- the views that see them ---------------------------------------------------------
 
 /** A standard view as the chooser takes it: its name and the direction

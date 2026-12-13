@@ -138,7 +138,9 @@ export async function measureVolume(s: ReverseSession, picked: readonly { id: nu
     largest: named.filter((r) => r.kind !== 'unsure').slice(0, KEPT_REGIONS).map((r) => ({ kind: r.kind, volume: r.volume, maxDepth: r.maxDepth, centroid: r.centroid, ...(r.face ? { face: { body: r.body?.name ?? null, index: r.face.index, madeBy: r.face.madeBy.name } } : {}) })),
     ...(within ? { within } : {}),
   }
-  return { ...out, regions: named, ...(meshFaults.length > 0 ? { meshFaults } : {}), ...(warnings.length > 0 ? { warnings } : {}) }
+  // standsIn: the area of the bodies' skin taken in where the scan has a
+  // hole, mm² — there the volume error reads the model against itself.
+  return { ...out, regions: named, standsIn: volume.patch.area, ...(meshFaults.length > 0 ? { meshFaults } : {}), ...(warnings.length > 0 ? { warnings } : {}) }
 }
 
 /** How many of the last volume compare's regions a comparison carries. */

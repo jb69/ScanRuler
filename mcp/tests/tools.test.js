@@ -80,13 +80,16 @@ test('the path is read into the bytes, and a returned file written where asked',
   const named = await saveFileResult(result, { path: 'out/x.step' }, { cwd: dir, outDir: dir })
   assert.equal(named.file.path, join(dir, 'out', 'x.step'))
   // A folder takes the file under its own name — numbered past the one
-  // written there before, never over it; a file path given is replaced.
+  // written there before, never over it; a file path given is replaced
+  // only with overwrite: true.
   const intoFolder = await saveFileResult(result, { path: dir }, { cwd: dir, outDir: '/elsewhere' })
   assert.equal(intoFolder.file.path, join(dir, 'part-elements-2.step'))
   assert.equal((await saveFileResult(result, {}, { cwd: dir, outDir: dir })).file.path, join(dir, 'part-elements-3.step'))
   assert.equal((await saveFileResult(result, { path: 'renders/' }, { cwd: dir, outDir: dir })).file.path, join(dir, 'renders', 'part-elements.step'), 'a path ending in a separator is a folder')
   const other = { file: { ...result.file, bytes: new Uint8Array([67]) } }
-  assert.equal((await saveFileResult(other, { path: 'out/x.step' }, { cwd: dir, outDir: dir })).file.path, join(dir, 'out', 'x.step'))
+  await assert.rejects(saveFileResult(other, { path: 'out/x.step' }, { cwd: dir, outDir: dir }), (e) => e.code === 'invalid_input' && /already there.*overwrite: true/.test(e.message))
+  assert.equal(await readFile(join(dir, 'out', 'x.step'), 'utf8'), 'AB', 'the file there kept')
+  assert.equal((await saveFileResult(other, { path: 'out/x.step', overwrite: true }, { cwd: dir, outDir: dir })).file.path, join(dir, 'out', 'x.step'))
   assert.equal(await readFile(join(dir, 'out', 'x.step'), 'utf8'), 'C')
 })
 
@@ -152,4 +155,21 @@ test('a picture in a batch, where it cannot be shown, is written to a file all t
   assert.equal((await batchedPicture(result, { path: 'mine.png' }, { cwd: dir, outDir: '/elsewhere' })).file.path, join(dir, 'mine.png'))
   // No picture, nothing written.
   assert.deepEqual(await batchedPicture({ width: 1 }, {}, { cwd: dir, outDir: dir }), { width: 1 })
+})
+
+test('an export is refused before it runs when its path names a file there, unless overwrite: true', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'scanruler-mcp-'))
+  await writeFile(join(dir, 'part.step'), 'keep me')
+  const exportStep = { name: 'reverse.export.step', returnsFile: true, input: { type: 'object', properties: {} } }
+  const tool = toolFor(exportStep, { outDir: dir, cwd: dir })
+  assert.equal(tool.inputSchema.properties.overwrite.type, 'boolean')
+  assert.match(tool.inputSchema.properties.path.description, /refused.*unless overwrite: true/)
+  await assert.rejects(inputFor(exportStep, { path: 'part.step' }, { cwd: dir }), (e) => e.code === 'invalid_input' && /part\.step is already there/.test(e.message))
+  // Told to, or a new name, or a folder: the page runs it, and neither
+  // path nor overwrite goes to the page.
+  for (const args of [{ path: 'part.step', overwrite: true }, { path: 'part-2.step' }, { path: dir }]) {
+    const { input } = await inputFor(exportStep, args, { cwd: dir })
+    assert.deepEqual(input, {})
+  }
+  assert.equal(await readFile(join(dir, 'part.step'), 'utf8'), 'keep me')
 })

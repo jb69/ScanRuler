@@ -387,6 +387,10 @@ namespaces, only the tab's tools of those namespaces, or all but those — see
   the server reads it and streams it to the tab. The exports and
   `project_save` take an optional `path` — a file, or a folder for the name
   ScanRuler gives it — and the server writes the file there and returns where.
+  A file path that names a file already there is refused before the tab
+  runs anything, unless the call says `overwrite: true`; a folder takes the
+  file numbered past one there. `saveTo` and `scanruler_write` refuse the
+  same way (`scanruler_write` takes `overwrite` too).
   `scan_open` and `project_load` take a folder too, and open the one mesh,
   or the one `.scanruler`, in it; with none or several the answer lists what
   is there.

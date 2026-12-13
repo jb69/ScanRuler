@@ -331,6 +331,9 @@ export interface Got {
   tolerance?: number
   featurePatches?: readonly FeaturePatch[]
   regions?: readonly RegionGot[]
+  /** The scan's circular rims the bodies close over — a hole the scan
+   *  shows through a wall that the model has not cut. */
+  openRims?: readonly { rim: number; at: readonly number[]; radius: number }[]
 }
 
 const r1 = (v: number) => Math.round(v * 10) / 10
@@ -380,7 +383,12 @@ export function planVerdict(s: ReverseSession, got: Got | null): Record<string, 
   const standing = patchesRead.filter((p) => !(p.region && skippedNames.has(p.region)))
   const patches = standing.filter((p) => !(p.outside && inferredAt(s, p.at))).sort((a, b) => b.depth - a.depth)
   const patchesInferred = standing.length - patches.length
-  const met = at !== null && at >= t.withinT && !looser && ownShort.length === 0 && open.length === 0 && lost.length === 0 && patches.length === 0
+  // A rim the scan shows and the model closes stands against the verdict
+  // unless a skipped region names it (the scan's open base, a hole the
+  // scanner left): the last nose cone was handed over without its drain
+  // hole, which the scan showed as a rim and no review ranked.
+  const rims = (got?.openRims ?? []).map((r) => ({ ...r, region: planRegionAt(s, [r.at[0], r.at[1], r.at[2]]) })).filter((r) => !(r.region && skippedNames.has(r.region)))
+  const met = at !== null && at >= t.withinT && !looser && ownShort.length === 0 && open.length === 0 && lost.length === 0 && patches.length === 0 && rims.length === 0
   const short: string[] = []
   if (at === null) short.push(`the ${t.side} side's share within T was not read${t.side === 'model' ? ' (compare_in_deviation with ways "both")' : ''}`)
   else if (at < t.withinT) short.push(`${at} % of ${t.withinT}`)
@@ -398,6 +406,14 @@ export function planVerdict(s: ReverseSession, got: Got | null): Record<string, 
       .map((p) => `${p.depth.toFixed(2)} mm at (${p.at.map(r1).join(', ')})${p.madeBy ? ` by ${p.madeBy}` : ''}${p.region ? ` on ${p.region}` : ''}`)
       .join('; ')
     short.push(`${patches.length} feature patch${patches.length === 1 ? '' : 'es'} over T (${where}) — model ${patches.length === 1 ? 'it' : 'them'}, or add the place to the plan as a region skipped with its reason (a warp, lettering) and compare again`)
+  }
+  if (rims.length > 0) {
+    const where = rims
+      .slice(0, 3)
+      // units-ok: the verdict's text, for the agent — in millimetres always.
+      .map((r) => `rim ${r.rim}, R${r1(r.radius)} mm at (${r.at.map(r1).join(', ')})${r.region ? ` on ${r.region}` : ''}`)
+      .join('; ')
+    short.push(`${rims.length} circular rim${rims.length === 1 ? '' : 's'} of the scan closed over by the model (${where}) — cut the hole, or add the place to the plan as a region skipped with its reason (the scan's open base, a gap the scanner left) and review again`)
   }
   const inferredSaid = inferred.length > 0 ? `${inferred.join(', ')} inferred where the scan saw nothing — say which in the chat` : ''
   const next = !met
@@ -421,6 +437,7 @@ export function planVerdict(s: ReverseSession, got: Got | null): Record<string, 
       ...(own.length > 0 && got ? { ownT: own.map((r) => ({ name: r.name, tolerance: r.tolerance, target: r.share ?? t.withinT, got: r.read ? (r.read.withinT === null ? null : pct(r.read.withinT)) : null, met: !ownShort.includes(r) && !patches.some((p) => p.region === r.name), ...(r.read ? {} : { why: 'not read' }) })) } : {}),
     },
     ...(lost.length > 0 ? { unbuilt: lost.map((r) => r.name) } : {}),
+    ...(rims.length > 0 ? { openRims: rims.map((r) => ({ rim: r.rim, at: r.at.map(r1), radius: Math.round(r.radius * 100) / 100, ...(r.region ? { region: r.region } : {}) })) } : {}),
     ...(got?.featurePatches || ownRead.length > 0 ? { featurePatches: { overT: patches.length, ...(patchesInferred > 0 ? { inInferred: patchesInferred } : {}), ...(patches.length > 0 ? { worst: patches.slice(0, 3).map((p) => ({ at: p.at.map(r1), depth: Math.round(p.depth * 100) / 100, ...(p.madeBy ? { madeBy: p.madeBy } : {}), ...(p.region ? { region: p.region } : {}) })) } : {}) } } : {}),
     ...gone,
     ...(next ? { next } : {}),
