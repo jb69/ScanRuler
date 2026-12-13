@@ -147,6 +147,14 @@ test('scanruler_write writes reports, and nothing an agent or a tool would act o
     assert.equal(await readFile(join(folder, path), 'utf8'), 'RMS 0.067 mm')
   }
 
+  // Never over a report there, unless told to.
+  const again = await server.call('scanruler_write', { path: 'report.md', text: 'RMS 0.05 mm' })
+  assert.equal(again.error, true)
+  assert.match(again.text, /already there.*overwrite: true/)
+  assert.equal(await readFile(join(folder, 'report.md'), 'utf8'), 'RMS 0.067 mm')
+  assert.equal((await server.call('scanruler_write', { path: 'report.md', text: 'RMS 0.05 mm', overwrite: true })).error, false)
+  assert.equal(await readFile(join(folder, 'report.md'), 'utf8'), 'RMS 0.05 mm')
+
   // A link inside the folder is judged by where it leads.
   const links = [['to-claude.md', join(folder, 'CLAUDE.md')], ['to-outside.md', join(dir, 'outside.md')]]
   let linked = true

@@ -11,7 +11,7 @@ import { refused, run, startHeadless, stlBytes, type Headless } from '../../../t
 import { createReverseSession, installReverseSession, type ReverseSession } from '../app/reSession'
 import { reviewHistory } from '../app/rePlan'
 import { ReClient } from '../core/reClient'
-import { againstMark, chooseViews, mergePlaces, placeMargin, type PatchSpot, type ReviewMark, trendOf, type VolumeSpot } from '../core/reviewPlaces'
+import { againstMark, chooseViews, DEEP_PLACE_T, DEEP_PLACES, mergePlaces, namePlaces, placeMargin, rimClosed, rimWindow, type PatchSpot, type ReviewMark, trendOf, type VolumeSpot } from '../core/reviewPlaces'
 import { localKernel } from './reLocal'
 import plugin from '../plugin'
 import { resetReverse } from './reReset'
@@ -76,6 +76,33 @@ describe('places, views and the trend', () => {
     // Past the margin, a patch is a place of its own.
     const off = mergePlaces(regions, [patch({ side: 'outside', at: [5, 5, 10 + placeMargin(0.2) + 0.5] })], 0.2)
     expect(off.map((p) => p.kind)).toEqual(['missing', 'excess', 'off'])
+  })
+
+  it('names a small place that reaches deep past T after the largest, a face off never', () => {
+    const T = 0.2
+    const at = (kind: 'missing' | 'excess' | 'off', mm3: number, maxDepth: number) => ({ kind, mm3, maxDepth })
+    // Six large shallow layers, then a drain hole through a 2 mm wall (tens
+    // of mm³, 2 mm deep), a face off as deep, and a small shallow lump.
+    const all = [...Array.from({ length: 6 }, (_, i) => at('excess', 5000 - i * 100, 0.5)), at('off', 30, 2), at('excess', 25, 2), at('missing', 20, 0.3)]
+    const named = namePlaces(all, 6, T)
+    expect(named).toHaveLength(7)
+    expect(named[6]).toMatchObject({ kind: 'excess', mm3: 25, deep: true })
+    expect(named.slice(0, 6).every((p) => p.deep === undefined)).toBe(true)
+    // At most DEEP_PLACES more, the deepest first; none under DEEP_PLACE_T × T.
+    const many = [at('excess', 900, 0.4), ...Array.from({ length: 5 }, (_, i) => at('missing', 10, 1 + i)), at('missing', 5, DEEP_PLACE_T * T - 0.01)]
+    const some = namePlaces(many, 1, T)
+    expect(some.slice(1).map((p) => p.maxDepth)).toEqual([5, 4, 3].slice(0, DEEP_PLACES))
+  })
+
+  it('reads a rim as closed over where a face crosses its axis near the centre', () => {
+    // A 2 mm wall at the rim, not cut: hits at 0 and 2.
+    expect(rimClosed([0, 2], 2, 0.2)).toBe(true)
+    // Cut through: the axis is clear until the far side, 40 mm on.
+    expect(rimClosed([40], 2, 0.2)).toBe(false)
+    // A blind floor past the window is a hole all the same.
+    expect(rimClosed([-rimWindow(2, 0.2) - 0.1, rimWindow(2, 0.2) + 0.1], 2, 0.2)).toBe(false)
+    // The centre buried in a solid.
+    expect(rimClosed([], 2, 0.2, true)).toBe(true)
   })
 
   it('chooses the views that see the places most, the first place first', () => {

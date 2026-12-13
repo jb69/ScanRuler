@@ -20,7 +20,7 @@ import { useShell } from '../../../src/state/shellStore'
 import { useStore } from '../../../src/state/store'
 import { STANDARD_VIEWS } from '../../../src/viewer/orthoViewport'
 import type { SceneManager } from '../../../src/viewer/SceneManager'
-import { chooseViews, mergePlaces, type FaceName, type PatchSpot, type Place, type ReviewMark, trendOf, type VolumeSpot } from '../core/reviewPlaces'
+import { chooseViews, mergePlaces, namePlaces, rimClosed, rimWindow, DEEP_PLACE_T, type FaceName, type PatchSpot, type Place, type ReviewMark, trendOf, type VolumeSpot } from '../core/reviewPlaces'
 import { useRePrefs } from '../state/rePrefs'
 import { ReviewPins } from '../viewer/reviewPins'
 import { compareBodies, type BodiesCompared, regionGot, regionsCompared } from './reBodyCommands'
@@ -41,6 +41,13 @@ const MAX_PLACES = 20
 const REVIEW_REGIONS = 16
 const REVIEW_PATCHES = 12
 
+/** How many of the volume error's unsure regions a review names. Unsure is
+ *  where the scan cannot tell inside from out — an open base, an inside the
+ *  scanner did not reach — and a wall modelled too thick there is invisible
+ *  to the places: the last nose cone's inside stayed up to 5 mm too solid
+ *  through every review. */
+const REVIEW_UNSURE = 4
+
 /** How many of the worst features the review names. */
 const REVIEW_FEATURES = 3
 
@@ -60,9 +67,66 @@ const faceName = (body: { name: string } | null | undefined, face: FaceRef): Fac
 
 /** The volume error's regions and the comparison's patches, as the merge
  *  takes them. */
-function spotsOf(volume: VolumeMeasured, compared: BodiesCompared): { regions: VolumeSpot[]; patches: PatchSpot[] } {
-  const regions: VolumeSpot[] = volume.regions.flatMap((r) => (r.kind === 'unsure' ? [] : [{ kind: r.kind, volume: r.volume, maxDepth: r.maxDepth, centroid: r.centroid, box: r.box, face: faceName(r.body, r.face) }]))
-  return { regions, patches: patchSpots(compared) }
+function spotsOf(volume: VolumeMeasured, compared: BodiesCompared): { regions: VolumeSpot[]; unsure: VolumeMeasured['regions']; patches: PatchSpot[] } {
+  const regions: VolumeSpot[] = volume.regions
+    .flatMap((r) => (r.kind === 'unsure' ? [] : [{ kind: r.kind, volume: r.volume, maxDepth: r.maxDepth, centroid: r.centroid, box: r.box, face: faceName(r.body, r.face) }]))
+    .slice(0, REVIEW_REGIONS)
+  const unsure = volume.regions.filter((r) => r.kind === 'unsure').slice(0, REVIEW_UNSURE)
+  return { regions, unsure, patches: patchSpots(compared) }
+}
+
+/** An unsure region as the review names it, with a first step: a section
+ *  across it, or a probe of the wall's thickness there. */
+function unsureOut(s: ReverseSession, r: VolumeMeasured['regions'][number], tolerance: number) {
+  const centroid = r2(r.centroid)
+  const face = faceName(r.body, r.face)
+  const cut = acrossPlace(s, { box: r.box as Place['box'], centroid, face })
+  return {
+    mm3: Math.round(r.volume),
+    maxDepth: round2(r.maxDepth),
+    at: centroid,
+    box: { min: r1(r.box.min), max: r1(r.box.max) },
+    face: face ? { index: face.index, madeBy: face.madeBy } : null,
+    check: sectionAcross(cut, tolerance),
+  }
+}
+
+// ---- the rims ---------------------------------------------------------------------
+
+type ScanCircle = { rim: number; circle: { center: Vec3; axis: Vec3; radius: number } }
+
+/**
+ * The scan's circular rims that the bodies close over: each circle scan.qa
+ * finds, its axis probed through its centre. A drain hole, a vent, a bore
+ * through a wall shows in the scan as a rim; the model with the wall
+ * unbroken there has not cut it. The scan's open base reads so too where
+ * the model closes it: the plan skips it by name.
+ */
+async function openRimsOf(s: ReverseSession, ids: number[], tolerance: number, within?: { min: Vec3; max: Vec3 }): Promise<{ rim: number; at: Vec3; radius: number }[] | { why: string }> {
+  let circles: ScanCircle[]
+  try {
+    // The longest rims come under largest, a circle where one holds; the
+    // rest that a circle fits, under circles.
+    const qa = (await runCommand('scan.qa', {})) as { rims?: { largest?: Partial<ScanCircle>[]; circles?: ScanCircle[] } }
+    circles = [...(qa.rims?.largest ?? []).filter((r): r is ScanCircle => r.circle !== undefined && r.rim !== undefined), ...(qa.rims?.circles ?? [])]
+  } catch (e) {
+    return { why: `the scan's rims were not read: ${errorMessage(e)}` }
+  }
+  if (within) circles = circles.filter((c) => [0, 1, 2].every((k) => c.circle.center[k] >= within.min[k] && c.circle.center[k] <= within.max[k]))
+  if (circles.length === 0) return []
+  const client = s.client()
+  if (!client) return { why: 'the CAD kernel is not running' }
+  const rays = circles.map(({ circle: c }) => {
+    const back = rimWindow(c.radius, tolerance) + 1
+    return { from: [c.center[0] - back * c.axis[0], c.center[1] - back * c.axis[1], c.center[2] - back * c.axis[2]] as Vec3, dir: c.axis }
+  })
+  const read = await client.bodyProbe(ids, circles.map((c) => c.circle.center), rays)
+  return circles.flatMap(({ rim, circle: c }, i) => {
+    const back = rimWindow(c.radius, tolerance) + 1
+    const hits = read.flatMap((b) => b.rays[i].hits.map((h) => h.t - back))
+    const inside = read.some((b) => b.solid && b.points[i]?.inside === true)
+    return rimClosed(hits, c.radius, tolerance, inside) ? [{ rim, at: r2(c.center), radius: c.radius }] : []
+  })
 }
 
 /** A comparison's patches, near and far, as the merge takes them. */
@@ -87,7 +151,7 @@ function patchSpots(compared: BodiesCompared): PatchSpot[] {
 
 /** A place as the answer names it — with the T it is judged at, where it
  *  lies in the box of a region with a T of its own. */
-function placeOut(s: ReverseSession, p: Place, several: boolean) {
+function placeOut(s: ReverseSession, p: Place & { deep?: true }, several: boolean) {
   const region = planRegionAt(s, [p.centroid[0], p.centroid[1], p.centroid[2]])
   const own = ownToleranceAt(s, p.centroid)
   return {
@@ -101,6 +165,7 @@ function placeOut(s: ReverseSession, p: Place, several: boolean) {
     box: { min: r1(p.box.min), max: r1(p.box.max) },
     face: p.face ? { ...(several ? { body: p.face.body } : {}), index: p.face.index, madeBy: p.face.madeBy } : null,
     by: p.by,
+    ...(p.deep ? { deep: true } : {}),
     ...(region ? { region } : {}),
     ...(own !== undefined ? { tolerance: own } : {}),
   }
@@ -254,7 +319,7 @@ export const review: Command<ReviewIn> = {
   name: 'review',
   title: 'Review the model against the scan',
   // units-ok: the command's description, for the agent — in millimetres always.
-  description: `The design loop in one call — after every step that changes the part, from the first feature on: the volume compare and the comparison with the scan (detail "score") read at T together and merged into the places most wrong, with the plan's verdict and the place to work on next. Answers tolerance (T, ± mm: tolerance, else the plan's T, else the live map's range); score (withinT, % of the scan read or far within ±T; read, far, rms, p95); volume (excess, missing, cell); byFeature (the ${REVIEW_FEATURES} worst); places (${REVIEW_PLACES} by default, ${MAX_PLACES} at most; placesFound counts them all), each with n, kind (missing, excess, off), mm3, maxDepth, area, at, box, the nearest face and its maker, by (volume, map, both, far) and the plan's region there — with its tolerance where that region has a T of its own, its first step read at it; regions (each plan region with a tolerance of its own, read at it in its box — the details the part's T hides: withinT, target (its own share, else the target's), read, far, rms, p95, vsLast, featurePatches over its T, places, and next where it is short of target or has a feature patch; the verdict holds each to target); inferred (the missing mm³ set aside in regions the plan marks inferred, by region; the totals keep them); trend (loop, vsLast, vsFirst — went better, worse, mixed or same); target (the plan's verdict, with next when not done); next (the place to work on and a first step). And the picture, inline: the map on the scan at ±T from the 2–4 views that best see the places, each place's number pinned (red missing, blue excess, amber off) — look at it every loop; picture: false leaves it out, and headless there is none (pictureWhy). within: a box only. The bodies: the visible solids by default. 15–25 s on a million vertices. Needs a scan. Changes nothing. The scan-to-cad guide's §5 reads each field.`,
+  description: `The design loop in one call — after every step that changes the part, from the first feature on: the volume compare and the comparison with the scan (detail "score") read at T together and merged into the places most wrong, with the plan's verdict and the place to work on next. Answers tolerance (T, ± mm: tolerance, else the plan's T, else the live map's range); score (withinT, % of the scan read or far within ±T; read, far, rms, p95); volume (excess, missing, unsure, cell, smallestSeen); noScan (the area of the model's skin taken in where the scan has a hole: the volume error is blind there); unsure (the largest regions the volume compare cannot call inside or outside — where the scan is open — each with mm3, maxDepth, at, box and a section to check it: not ranked among places, so a wall too thick there shows only here); byFeature (the ${REVIEW_FEATURES} worst); places (${REVIEW_PLACES} by default, ${MAX_PLACES} at most, ranked by material — then up to 3 more that reach ${DEEP_PLACE_T} T deep or more, marked deep: a hole through a thin wall is small in mm³; placesFound counts them all), each with n, kind (missing, excess, off), mm3, maxDepth, area, at, box, the nearest face and its maker, by (volume, map, both, far) and the plan's region there — with its tolerance where that region has a T of its own, its first step read at it; regions (each plan region with a tolerance of its own, read at it in its box — the details the part's T hides: withinT, target (its own share, else the target's), read, far, rms, p95, vsLast, featurePatches over its T, places, and next where it is short of target or has a feature patch; the verdict holds each to target); rims (open: the scan's circular rims, as scan.qa finds them, that the model closes over — a hole the scan shows and the model has not cut; each stands against the target until cut or skipped by name in the plan); inferred (the missing mm³ set aside in regions the plan marks inferred, by region; the totals keep them); trend (loop, vsLast, vsFirst — went better, worse, mixed or same); target (the plan's verdict, with next when not done); next (the place to work on and a first step). And the picture, inline: the map on the scan at ±T from the 2–4 views that best see the places, each place's number pinned (red missing, blue excess, amber off) — look at it every loop; picture: false leaves it out, and headless there is none (pictureWhy). within: a box only. The bodies: the visible solids by default. 15–25 s on a million vertices. Needs a scan. Changes nothing. The scan-to-cad guide's §5 reads each field.`,
   input: obj({
     // units-ok: the command's schema, for the agent — in millimetres always.
     tolerance: num('T, ± mm; the plan’s T by default, else the live map’s range.', { exclusiveMinimum: 0 }),
@@ -282,7 +347,7 @@ export const review: Command<ReviewIn> = {
     const started = Date.now()
     const ids = picked.map((b) => b.id)
 
-    const volume = await measureVolume(s, picked, { tolerance: T, regions: REVIEW_REGIONS, kinds: ['excess', 'missing'], ...(cell !== undefined ? { cell } : {}), ...(within ? { within } : {}) }, ctx.progress)
+    const volume = await measureVolume(s, picked, { tolerance: T, regions: 2 * REVIEW_REGIONS, kinds: ['excess', 'missing', 'unsure'], ...(cell !== undefined ? { cell } : {}), ...(within ? { within } : {}) }, ctx.progress)
     ctx.progress('Comparing with the scan…')
     const compared = await compareBodies(s, { bodies: ids, range: T, tolerance: T, spots: 0, faces: 0, patches: REVIEW_PATCHES, features: REVIEW_FEATURES, ...(within ? { within } : {}) })
     // The regions the plan gives a T of their own, each read at it in its
@@ -291,12 +356,16 @@ export const review: Command<ReviewIn> = {
     const owned = await regionsCompared(s, ids, within)
     const regionsGot = owned.map(regionGot)
 
-    const { regions, patches } = spotsOf(volume, compared)
+    ctx.progress('Reading the scan’s rims…')
+    const rimsRead = await openRimsOf(s, ids, T, within)
+    const openRims = Array.isArray(rimsRead) ? rimsRead : []
+
+    const { regions, unsure, patches } = spotsOf(volume, compared)
     // What the plan says was inferred where the scan saw nothing is told
     // apart, below; the rest ranked, numbered as it stands.
     const { ranked, inferred } = setAsideInferred(s, mergePlaces(regions, patches, T))
     const all = ranked.map((p, i) => ({ ...p, n: i + 1 }))
-    const places = all.slice(0, placeCount)
+    const places = namePlaces(all, placeCount, T)
     const several = picked.length > 1
     const seen = compared.read + (compared.far?.count ?? 0)
     const withinT = seen > 0 ? round1((100 * compared.within) / seen) : null
@@ -314,7 +383,7 @@ export const review: Command<ReviewIn> = {
     // The feature patches over T on the scan, far ones too, held against
     // the plan: a share within T with a blade 0.5 mm off is not met.
     const featurePatches = patches.filter((p) => p.kind === 'feature').map((p) => ({ at: p.at, depth: Math.abs(p.extreme), madeBy: p.face?.madeBy ?? null, outside: p.side === 'outside' }))
-    const verdict = planVerdict(s, withinT === null ? null : { withinT, tolerance: T, featurePatches, ...(regionsGot.length > 0 ? { regions: regionsGot } : {}) })
+    const verdict = planVerdict(s, withinT === null ? null : { withinT, tolerance: T, featurePatches, ...(regionsGot.length > 0 ? { regions: regionsGot } : {}), ...(openRims.length > 0 ? { openRims } : {}) })
     const top = places[0]
     const met = verdict?.met === true && ((verdict.regions as { open?: unknown[] } | undefined)?.open?.length ?? 0) === 0
 
@@ -350,9 +419,12 @@ export const review: Command<ReviewIn> = {
     })
     const shortRegion = regionsOut.find((r) => r.next !== undefined)
     // The top place is judged at its region's own T where it lies in one.
+    const rimFirst = openRims[0]
     const next = top
       ? nextStep(s, top, ownToleranceAt(s, top.centroid) ?? T)
-      : shortRegion
+      : rimFirst
+        ? `no place over T, but rim ${rimFirst.rim} of the scan (R${round2(rimFirst.radius)} at (${r1(rimFirst.at).join(', ')})) is closed over by the model: cut the hole it shows, or skip it by name in the plan`
+        : shortRegion
         ? `no place over T; ${shortRegion.next}`
         : `no place over T${met ? ' — the target is met' : ''}: compare_in_deviation for the model side, then the handover`
 
@@ -370,7 +442,36 @@ export const review: Command<ReviewIn> = {
         rms: compared.rms === null ? null : round2(compared.rms),
         p95: compared.p95 === null ? null : round2(compared.p95),
       },
-      volume: { excess: volume.totals.excess, missing: volume.totals.missing, cell: volume.cell },
+      volume: { excess: volume.totals.excess, missing: volume.totals.missing, unsure: volume.totals.unsure, cell: volume.cell, smallestSeen: volume.smallestSeen },
+      ...(volume.standsIn >= 1
+        ? {
+            noScan: {
+              area: Math.round(volume.standsIn),
+              // units-ok: the agent's answer — in millimetres always.
+              say: 'mm² of the model’s skin stands in for scan where the scan has a hole (an open base, an inside the scanner did not reach): there the volume error reads the model against itself, so a wall too thick or a hole not cut there shows as no place. Read those walls with reverse.body.probe or a section, and mark what the scan cannot settle inferred in the plan',
+            },
+          }
+        : {}),
+      ...(unsure.length > 0
+        ? {
+            unsure: {
+              regions: unsure.map((r) => unsureOut(s, r, T)),
+              // units-ok: the agent's answer — in millimetres always.
+              say: 'mm³ the volume compare cannot call inside or outside — where the scan is open (an open base, an inside it did not reach). Not ranked among places, so a wall modelled too thick there never shows as one: read each with its check, or reverse.body.probe the wall, and mark the region inferred in the plan where the scan cannot settle it',
+            },
+          }
+        : {}),
+      ...(openRims.length > 0
+        ? {
+            rims: {
+              open: openRims.map((r) => ({ rim: r.rim, at: r.at, radius: round2(r.radius) })),
+              // units-ok: as above.
+              say: 'circular rims of the scan (scan.qa) the model closes over: a hole the scan shows through a wall and the model has not cut. Cut each, or skip it by name in the plan (reverse.plan.set a region at it, then reverse.plan.tick { skip }) — they stand against the target until then',
+            },
+          }
+        : !Array.isArray(rimsRead)
+          ? { rimsWhy: rimsRead.why }
+          : {}),
       ...(volume.warnings ? { warnings: volume.warnings } : {}),
       ...(inferred.length > 0
         ? {

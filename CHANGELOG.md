@@ -5,6 +5,32 @@ bar and the imprint is the entry it belongs to; the `.scanruler` projects it
 saves carry the same number as `appVersion`. How a release is cut is in
 `docs/development.md` under "Releases".
 
+## Unreleased
+
+- **The review names what it used to hide** (Reverse engineer). `reverse_body_review`
+  ranked places by volume and showed six, so a hole through a thin wall,
+  a few mm³, was never named however deep it went; and it dropped the
+  volume it could not call inside or outside, and said nothing of where the
+  model's own skin stood in for scan that was never there. It now names up
+  to three more places that reach 3 T deep or more, marked `deep`; names
+  `unsure` regions with a section to check each; says under `noScan` how
+  much of the model the volume error read against itself; and lists under
+  `rims` each round rim of the scan the model closes over — a drain hole
+  the scan shows and the model has not cut — which holds the plan's target
+  as "not done" until it is cut or skipped by name. A nose cone went out
+  without its drain hole, and with its inside up to 5 mm too solid, through
+  every review.
+- **One rule for rims and holes** (Reverse engineer guide). The scan-to-cad
+  guide said both that a round rim is a hole and that an open rim is
+  missing data. It now says when a rim is which, to ask when it could be
+  either, and checks every round rim before the handover.
+- **Exports are not written over a file without being told** (agent
+  connector). A path naming a file already there replaced it; now the call
+  is refused before anything runs unless it says `overwrite: true`.
+  `saveTo` and `scanruler_write` refuse the same way. A folder still takes
+  the file numbered past one there. Pictures never replaced a file and
+  still do not.
+
 ## 0.13.0 — 2026-12-09
 
 - **A cone fits a chamfer** (2026-12-07). Fitting a cone found the centre of
